@@ -43,7 +43,11 @@ let activeYoutubeStreams = 0;
 let lastWorkingYoutubeCombo = null;
 const YOUTUBE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const COOKIES_TXT_PATH = path.resolve(__dirname, "..", "cookies.txt");
+// "default" lets yt-dlp pick its own player clients. YouTube changes which clients get
+// playable formats often, and yt-dlp's built-in choice tracks that; forcing one client
+// (android/ios/web) broke playback entirely in Dec 2026 ("Requested format is not available").
 const YTDLP_PROFILES = [
+  { name: "default", extractorArgs: null, format: "bestaudio/best" },
   { name: "age_mixed", extractorArgs: "youtube:player_client=tv_downgraded,web_creator,web", format: "bestaudio/best" },
   { name: "android", extractorArgs: "youtube:player_client=android", format: "bestaudio/best" },
   { name: "ios", extractorArgs: "youtube:player_client=ios", format: "bestaudio/best" },
@@ -90,15 +94,16 @@ function getYoutubeDlCookieCandidates() {
 }
 
 function createYoutubeDlBaseArgs(profile, extraArgs = {}) {
-  return {
+  const args = {
     ignoreConfig: true,
     noWarnings: true,
     noCheckCertificates: true,
-    extractorArgs: profile.extractorArgs,
     forceIpv4: true,
     userAgent: YOUTUBE_USER_AGENT,
     ...extraArgs,
   };
+  if (profile.extractorArgs) args.extractorArgs = profile.extractorArgs;
+  return args;
 }
 
 // Always resolves to the profile's own generic yt-dlp selector (e.g. "bestaudio/best") --
@@ -567,6 +572,8 @@ module.exports = {
   async playMusic(interaction, seek = null) {
     let releaseYoutubeSlot = null;
     let youtubeDlChild = null;
+    let usedRememberedCombo = false;
+    let ytExitCode = null;
     let durationCapTimer = null;
     try {
       const exampleEmbed = new EmbedBuilder()
@@ -659,6 +666,7 @@ module.exports = {
         let stream;
         let usedCombo = null;
         if (lastWorkingYoutubeCombo) {
+          usedRememberedCombo = true;
           try {
             const result = await tryDirectYoutubeStream(videoUrl, seek, lastWorkingYoutubeCombo);
             youtubeDlChild = result.child;
@@ -666,6 +674,8 @@ module.exports = {
             usedCombo = lastWorkingYoutubeCombo;
             console.log(`YouTube stream started via remembered combo (${usedCombo.profile.name}, ${usedCombo.cookieCandidate?.name || "no-cookies"}, runtime=${usedCombo.runtimeCandidate?.name || "default"})`);
           } catch (err) {
+            usedRememberedCombo = false;
+            lastWorkingYoutubeCombo = null;
             console.log("Remembered yt-dlp combo failed, falling back to full cascade:", err.message);
           }
         }
@@ -691,10 +701,17 @@ module.exports = {
         stream.once("end", releaseOnce);
         stream.once("error", releaseOnce);
         stream.once("close", releaseOnce);
-        youtubeDlChild.once("close", (code) => {
-          if (code && code !== 0 && code !== 143) {
-            console.log("yt-dlp exited with code", code, stderrLog || "");
-          }
+        const comboForThisPlay = usedCombo;
+        ytExitCode = new Promise((resolve) => {
+          youtubeDlChild.once("close", (code) => {
+            if (code && code !== 0 && code !== 143) {
+              console.log("yt-dlp exited with code", code, stderrLog || "");
+              // The remembered combo can pass the short grace window and still fail a moment
+              // later; forget it so the next attempt re-runs the full (verified) cascade.
+              if (lastWorkingYoutubeCombo === comboForThisPlay) lastWorkingYoutubeCombo = null;
+            }
+            resolve(code);
+          });
         });
 
         resource = createAudioResource(stream, {
@@ -750,6 +767,14 @@ module.exports = {
         youtubeDlChild?.kill("SIGTERM");
         // Stopped because we left voice -- don't advance the queue or rejoin.
         if (disconnectedFromVoice) return;
+        if (usedRememberedCombo && ytExitCode) {
+          const code = await Promise.race([ytExitCode, new Promise((r) => setTimeout(() => r(null), 3000))]);
+          if (code && code !== 0 && code !== 143) {
+            console.log("Remembered yt-dlp combo failed mid-start, retrying this song with full cascade");
+            this.playMusic(interaction);
+            return;
+          }
+        }
         const results = await mongo.findQueueByGuildId(interaction.guildId);
         if (!results?.songs) return;
         if (!results.loop) {
