@@ -140,6 +140,13 @@ const ACTION_RULE = () => "You can also DO things with your tools: play/queue mu
 const PASS_RULE = "You are already in a conversation in this channel. If the last message is NOT directed at Jumbo and doesn't invite Jumbo to answer (e.g. people talking to each other), reply with exactly PASS and nothing else.";
 
 // Returns { text, toolCalls }. Tools are only offered when someone is talking to Jumbo.
+// Action tools (music, voice, polls, reminders) are only offered when the message actually asks for
+// one; otherwise the model just gets web_search. Stops random "play_song" calls during banter.
+const ACTION_INTENT = /\b(play|playing|queue|skip|stop|pause|loop|song|songs|music|track|tracks|banger|playlist|put on|up next|next song|vc|voice|say|speak|tts|poll|vote|remind|reminder|remove|delete)\b/i;
+function toolsFor(text) {
+  return ACTION_INTENT.test(String(text || "")) ? TOOLS : TOOLS.filter((t) => INFO_TOOLS.has(t.function.name));
+}
+
 async function buildReply(client, cfg, message, allowPass = false, withTools = false) {
   const fetched = await message.channel.messages.fetch({ limit: cfg.history, before: message.id });
   const history = [...fetched.values()].reverse().concat([message]);
@@ -157,7 +164,16 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
   // First pass is fast (no hidden reasoning). If the model decides to search, it then reasons
   // over the results before answering, so banter stays quick and factual answers get thought.
   const think = withTools && cfg.thinking !== false;
-  let msg = await callLLMRaw(cfg, convo, withTools ? TOOLS : null, false);
+  const offered = withTools ? toolsFor(message.content) : null;
+  // People in this chat (authors + mentions) must never be web-searched.
+  const members = new Set();
+  for (const m of history) {
+    members.add(m.author.username.toLowerCase());
+    if (m.member?.displayName) members.add(m.member.displayName.toLowerCase());
+    m.mentions?.users?.forEach((u) => members.add(u.username.toLowerCase()));
+  }
+  members.delete("jumbo"); members.delete("kevjumbo");
+  let msg = await callLLMRaw(cfg, convo, offered, false);
   // Info tools (web_search): run them and feed results back, up to 2 rounds.
   for (let round = 0; withTools && round < 2; round++) {
     const calls = (msg.tool_calls || []).map(parse).filter((t) => t.name);
@@ -166,15 +182,21 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
     convo.push({ role: "assistant", content: msg.content || "", tool_calls: msg.tool_calls });
     for (const t of calls) {
       let result = "skipped";
-      if (INFO_TOOLS.has(t.name)) {
+      const q = String(t.args?.query || "").toLowerCase();
+      const who = [...members].find((n) => n.length > 2 && q.includes(n));
+      if (INFO_TOOLS.has(t.name) && who) {
+        result = `not searched: "${who}" is a member of this Discord server, not a public figure. Answer from what the chat shows about them, or just ask.`;
+        console.log(`chat info: blocked search about member "${who}"`);
+      } else if (INFO_TOOLS.has(t.name)) {
         try { result = await runTool(message, t.name, t.args); } catch (e) { result = "error: " + e.message; }
         console.log(`chat info: ${t.name} ${JSON.stringify(t.args).slice(0, 120)}`);
       }
       convo.push({ role: "tool", tool_call_id: t.id, content: String(result).slice(0, 3000) });
     }
-    msg = await callLLMRaw(cfg, convo, TOOLS, think);
+    msg = await callLLMRaw(cfg, convo, offered, think);
   }
-  const toolCalls = (msg.tool_calls || []).map(parse).filter((t) => t.name && !INFO_TOOLS.has(t.name)).slice(0, 3);
+  const allowed = new Set((offered || []).map((t) => t.function.name));
+  const toolCalls = (msg.tool_calls || []).map(parse).filter((t) => t.name && !INFO_TOOLS.has(t.name) && allowed.has(t.name)).slice(0, 3);
   let text = clean(msg.content);
   // The model sometimes writes its reasoning as the reply ("hmm let me think... the user is asking...").
   // Retry once asking for only the message; if it still reasons, post nothing.
