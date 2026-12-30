@@ -1,8 +1,11 @@
 // chat.js: lets Jumbo chat in approved servers using the local LLM (llama-server on mega CT 102).
-// Replies every time it is @mentioned or someone replies to it; otherwise replies at random
+// Replies every time it is @mentioned, replied to, or named ("jumbo"/"kevjumbo" in the text); otherwise replies at random
 // (chance per message, with a per-channel cooldown). Settings live in chat-config.json.
 // Owner-only text commands (any server): "jumbo chat on|off", "jumbo chance <percent>",
-// "jumbo cooldown <minutes>", "jumbo server add|remove <guildId>", "jumbo status".
+// "jumbo cooldown <minutes>", "jumbo window <minutes>|off", "jumbo server add|remove <guildId>", "jumbo status".
+// Conversation window: after Jumbo replies, the next messages in that channel (for windowSec,
+// reset by each message from a participant) are offered to the model, which may answer PASS
+// to stay quiet when the message isn't meant for Jumbo.
 const fs = require("fs");
 const path = require("path");
 
@@ -18,6 +21,8 @@ const DEFAULTS = {
   model: "qwen4-35b-a3b-uncensored",
   maxTokens: 160,
   timeoutSec: 240, // cold model load can take ~2 min
+  windowSec: 180, // conversation window after Jumbo replies (0 = off)
+  windowMaxTurns: 8, // max replies Jumbo makes inside one window
 };
 
 function loadCfg() {
@@ -75,12 +80,14 @@ async function callLLM(cfg, messages) {
   return clean(data.choices?.[0]?.message?.content);
 }
 
-async function buildReply(client, cfg, message) {
+const PASS_RULE = "You are already in a conversation in this channel. If the last message is NOT directed at Jumbo and doesn't invite Jumbo to answer (e.g. people talking to each other), reply with exactly PASS and nothing else.";
+
+async function buildReply(client, cfg, message, allowPass = false) {
   const fetched = await message.channel.messages.fetch({ limit: cfg.history, before: message.id });
   const history = [...fetched.values()].reverse().concat([message]);
   const transcript = history.map((m) => lineFor(m, client.user.id)).join("\n");
   return callLLM(cfg, [
-    { role: "system", content: systemPrompt(message.guild.name, message.channel.name) },
+    { role: "system", content: systemPrompt(message.guild.name, message.channel.name) + (allowPass ? " " + PASS_RULE : "") },
     { role: "user", content: `Recent chat (oldest first):\n${transcript}\n\nWrite Jumbo's reply to ${message.author.username}'s last message.` },
   ]);
 }
@@ -91,6 +98,8 @@ async function handleOwnerCommand(message, cfg) {
   if (c === "chat" && /^(on|off)$/i.test(arg1 || "")) cfg.enabled = arg1.toLowerCase() === "on";
   else if (c === "chance" && !isNaN(parseFloat(arg1))) cfg.chance = Math.max(0, Math.min(100, parseFloat(arg1))) / 100;
   else if (c === "cooldown" && !isNaN(parseFloat(arg1))) cfg.cooldownSec = Math.max(0, parseFloat(arg1) * 60);
+  else if (c === "window" && /^off$/i.test(arg1 || "")) cfg.windowSec = 0;
+  else if (c === "window" && !isNaN(parseFloat(arg1))) cfg.windowSec = Math.max(0, parseFloat(arg1) * 60);
   else if (c === "server" && /^(add|remove)$/i.test(arg1 || "") && /^\d+$/.test(arg2 || "")) {
     const set = new Set(cfg.guilds);
     arg1.toLowerCase() === "add" ? set.add(arg2) : set.delete(arg2);
@@ -99,7 +108,7 @@ async function handleOwnerCommand(message, cfg) {
   saveCfg(cfg);
   const names = cfg.guilds.map((id) => message.client.guilds.cache.get(id)?.name || id).join(", ");
   await message.reply({
-    content: `chat **${cfg.enabled ? "on" : "off"}** · random chance ${(cfg.chance * 100).toFixed(1)}% · cooldown ${Math.round(cfg.cooldownSec / 60)} min · servers: ${names}`,
+    content: `chat **${cfg.enabled ? "on" : "off"}** · random chance ${(cfg.chance * 100).toFixed(1)}% · cooldown ${Math.round(cfg.cooldownSec / 60)} min · convo window ${cfg.windowSec ? Math.round(cfg.windowSec / 60) + " min" : "off"} · servers: ${names}`,
     allowedMentions: { parse: [], repliedUser: false },
   });
   return true;
@@ -108,6 +117,7 @@ async function handleOwnerCommand(message, cfg) {
 module.exports = function setupChat(client) {
   const lastRandom = new Map(); // channelId -> ms
   const busy = new Set(); // channelIds currently generating
+  const convos = new Map(); // channelId -> { users:Set, expires:ms, turns:n }
   let lastLLM = 0;
 
   const warm = (cfg) => {
@@ -120,7 +130,7 @@ module.exports = function setupChat(client) {
       if (!message.guild || message.author.bot) return;
       const cfg = loadCfg();
 
-      if (message.author.id === cfg.owner && /^jumbo\s+(chat|chance|cooldown|server|status)\b/i.test(message.content)) {
+      if (message.author.id === cfg.owner && /^jumbo\s+(chat|chance|cooldown|window|server|status)\b/i.test(message.content)) {
         if (await handleOwnerCommand(message, cfg)) return;
       }
       if (!cfg.enabled || !cfg.guilds.includes(message.guild.id)) return;
@@ -132,12 +142,18 @@ module.exports = function setupChat(client) {
         const ref = await message.fetchReference().catch(() => null);
         repliedToMe = ref?.author?.id === client.user.id;
       }
-      const direct = mentioned || repliedToMe;
+      const namedMe = /\b(kev)?jumbo\b/i.test(message.content || ""); // "jumbo" or "kevjumbo" typed out
+      const direct = mentioned || repliedToMe || namedMe;
 
-      // Keep the model warm while people are chatting (it unloads after 15 idle minutes).
+      // Keep the model warm while people are chatting (it unloads after the idle timeout).
       if (Date.now() - lastLLM > 13 * 60 * 1000) warm(cfg);
 
-      if (!direct) {
+      const now = Date.now();
+      const w = convos.get(message.channel.id);
+      const inWindow = !direct && cfg.windowSec > 0 && w && now < w.expires && w.turns < cfg.windowMaxTurns;
+      if (inWindow && w.users.has(message.author.id)) w.expires = now + cfg.windowSec * 1000;
+
+      if (!direct && !inWindow) {
         const last = lastRandom.get(message.channel.id) || 0;
         if (Date.now() - last < cfg.cooldownSec * 1000) return;
         if (Math.random() >= cfg.chance) return;
@@ -146,17 +162,33 @@ module.exports = function setupChat(client) {
       if (busy.has(message.channel.id)) return;
       busy.add(message.channel.id);
 
-      message.channel.sendTyping().catch(() => {});
-      const typing = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
+      // In-window messages may get PASS, so don't show "typing" for them.
+      let typing = null;
+      if (!inWindow) {
+        message.channel.sendTyping().catch(() => {});
+        typing = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
+      }
       try {
-        const reply = await buildReply(client, cfg, message);
+        const reply = await buildReply(client, cfg, message, inWindow);
         lastLLM = Date.now();
-        if (reply) {
-          await message.reply({ content: reply, allowedMentions: { parse: [], repliedUser: true } });
-          console.log(`chat: replied in ${message.guild.name} #${message.channel.name} (${direct ? "direct" : "random"})`);
+        const kind = direct ? "direct" : inWindow ? "window" : "random";
+        if (!reply || /^pass\b/i.test(reply)) {
+          if (inWindow) console.log(`chat: passed in ${message.guild.name} #${message.channel.name}`);
+          return;
+        }
+        await message.reply({ content: reply, allowedMentions: { parse: [], repliedUser: true } });
+        console.log(`chat: replied in ${message.guild.name} #${message.channel.name} (${kind})`);
+        if (cfg.windowSec > 0) {
+          const cur = convos.get(message.channel.id);
+          const live = cur && Date.now() < cur.expires;
+          const next = live ? cur : { users: new Set(), turns: 0 };
+          next.users.add(message.author.id);
+          next.turns = direct ? 0 : next.turns + 1; // a direct mention/reply restarts the turn count
+          next.expires = Date.now() + cfg.windowSec * 1000;
+          convos.set(message.channel.id, next);
         }
       } finally {
-        clearInterval(typing);
+        if (typing) clearInterval(typing);
         busy.delete(message.channel.id);
       }
     } catch (err) {
