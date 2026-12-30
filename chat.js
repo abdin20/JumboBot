@@ -24,6 +24,8 @@ const DEFAULTS = {
   model: "qwen4-35b-a3b-uncensored",
   maxTokens: 700,
   timeoutSec: 240, // cold model load can take ~2 min
+  thinking: true, // let the model reason (hidden) before answering real questions
+  thinkTokens: 1500, // extra token budget for that hidden reasoning
   windowSec: 180, // conversation window after Jumbo replies (0 = off)
   windowMaxTurns: 8, // max replies Jumbo makes inside one window
 };
@@ -62,6 +64,12 @@ function clean(text) {
     .slice(0, 3800);
 }
 
+function isQuestion(text) {
+  const t = String(text || "").replace(/<@!?\d+>/g, "").replace(/\b(kev)?jumbo\b[,:]?/gi, "").trim().toLowerCase();
+  return t.includes("?") || /^(who|what|whats|what's|why|how|which|when|where|can you|could you|should|is|are|do|does|did|recommend|explain|compare|tell me|give me|find|look up|search|if you)\b/.test(t);
+}
+
+const REASONING_UNUSED_isQuestion = isQuestion; // kept for future tuning
 const REASONING = [
   /^(hmm+|okay|ok,? so|alright,? so|so,? the user|let me (think|see)|thinking)\b/i,
   /\b(the user|abdin|they|he|she) (is|are|was) asking\b/i,
@@ -100,10 +108,10 @@ function lineFor(msg, botId) {
   return `${name}: ${text.replace(/\s+/g, " ").slice(0, 400)}`;
 }
 
-async function callLLMRaw(cfg, messages, tools = null) {
+async function callLLMRaw(cfg, messages, tools = null, think = false) {
   const body = {
-    model: cfg.model, max_tokens: cfg.maxTokens, temperature: 0.9,
-    chat_template_kwargs: { enable_thinking: false }, messages,
+    model: cfg.model, max_tokens: cfg.maxTokens + (think ? cfg.thinkTokens : 0), temperature: think ? 0.7 : 0.9,
+    chat_template_kwargs: { enable_thinking: !!think }, messages,
   };
   if (tools) body.tools = tools;
   const res = await fetch(cfg.llmUrl, {
@@ -122,7 +130,7 @@ async function callLLM(cfg, messages) {
 
 const ACTION_RULE = () => "You can also DO things with your tools: play/queue music, skip, stop, loop, show or edit the queue, play people's all-time most requested songs (play_greatest_hits), speak in voice chat, make polls and set reminders. " +
   "Use a tool ONLY when the person clearly asks for that action. Music and voice actions happen in the requester's voice channel. " +
-  "For anything factual you're not sure about (sports, scores, rosters, stats, news, current events), call web_search first and only state facts found in the results; if the results don't say, joke instead of making things up. " +
+  "Use web_search whenever a question involves real-world things you might not know well or that may have changed: sports, scores, rosters, stats, news, current events, anime, shows, movies, games, music, artists, celebrities, products, prices, places, recommendations or trivia. Search before answering and base the answer on the results (you can search twice). Don't search for the people in this chat. If the results don't say, be honest instead of making things up. " +
   "You may add a short line of text with the action. Today is " + new Date().toLocaleDateString("en-CA", { timeZone: "America/Toronto" }) + " (Toronto time).";
 
 const PASS_RULE = "You are already in a conversation in this channel. If the last message is NOT directed at Jumbo and doesn't invite Jumbo to answer (e.g. people talking to each other), reply with exactly PASS and nothing else.";
@@ -142,7 +150,10 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
     try { args = typeof t.function?.arguments === "string" ? JSON.parse(t.function.arguments || "{}") : (t.function?.arguments || {}); } catch {}
     return { id: t.id, name: t.function?.name, args };
   };
-  let msg = await callLLMRaw(cfg, convo, withTools ? TOOLS : null);
+  // First pass is fast (no hidden reasoning). If the model decides to search, it then reasons
+  // over the results before answering, so banter stays quick and factual answers get thought.
+  const think = withTools && cfg.thinking !== false;
+  let msg = await callLLMRaw(cfg, convo, withTools ? TOOLS : null, false);
   // Info tools (web_search): run them and feed results back, up to 2 rounds.
   for (let round = 0; withTools && round < 2; round++) {
     const calls = (msg.tool_calls || []).map(parse).filter((t) => t.name);
@@ -157,7 +168,7 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
       }
       convo.push({ role: "tool", tool_call_id: t.id, content: String(result).slice(0, 3000) });
     }
-    msg = await callLLMRaw(cfg, convo, TOOLS);
+    msg = await callLLMRaw(cfg, convo, TOOLS, think);
   }
   const toolCalls = (msg.tool_calls || []).map(parse).filter((t) => t.name && !INFO_TOOLS.has(t.name)).slice(0, 3);
   let text = clean(msg.content);
@@ -183,6 +194,7 @@ async function handleOwnerCommand(message, cfg) {
   else if (c === "chance" && !isNaN(parseFloat(arg1))) cfg.chance = Math.max(0, Math.min(100, parseFloat(arg1))) / 100;
   else if (c === "cooldown" && !isNaN(parseFloat(arg1))) cfg.cooldownSec = Math.max(0, parseFloat(arg1) * 60);
   else if (c === "actions" && /^(on|off)$/i.test(arg1 || "")) cfg.actions = arg1.toLowerCase() === "on";
+  else if (c === "thinking" && /^(on|off)$/i.test(arg1 || "")) cfg.thinking = arg1.toLowerCase() === "on";
   else if (c === "window" && /^off$/i.test(arg1 || "")) cfg.windowSec = 0;
   else if (c === "window" && !isNaN(parseFloat(arg1))) cfg.windowSec = Math.max(0, parseFloat(arg1) * 60);
   else if (c === "server" && /^(add|remove)$/i.test(arg1 || "") && /^\d+$/.test(arg2 || "")) {
@@ -193,7 +205,7 @@ async function handleOwnerCommand(message, cfg) {
   saveCfg(cfg);
   const names = cfg.guilds.map((id) => message.client.guilds.cache.get(id)?.name || id).join(", ");
   await message.reply({
-    content: `chat **${cfg.enabled ? "on" : "off"}** · random chance ${(cfg.chance * 100).toFixed(1)}% · cooldown ${Math.round(cfg.cooldownSec / 60)} min · actions ${cfg.actions === false ? "off" : "on"} · convo window ${cfg.windowSec ? Math.round(cfg.windowSec / 60) + " min" : "off"} · servers: ${names}`,
+    content: `chat **${cfg.enabled ? "on" : "off"}** · random chance ${(cfg.chance * 100).toFixed(1)}% · cooldown ${Math.round(cfg.cooldownSec / 60)} min · actions ${cfg.actions === false ? "off" : "on"} · thinking ${cfg.thinking === false ? "off" : "on"} · convo window ${cfg.windowSec ? Math.round(cfg.windowSec / 60) + " min" : "off"} · servers: ${names}`,
     allowedMentions: { parse: [], repliedUser: false },
   });
   return true;
@@ -215,7 +227,7 @@ module.exports = function setupChat(client) {
       if (!message.guild || message.author.bot) return;
       const cfg = loadCfg();
 
-      if (message.author.id === cfg.owner && /^jumbo\s+(chat|chance|cooldown|window|actions|server|status)\b/i.test(message.content)) {
+      if (message.author.id === cfg.owner && /^jumbo\s+(chat|chance|cooldown|window|actions|thinking|server|status)\b/i.test(message.content)) {
         if (await handleOwnerCommand(message, cfg)) return;
       }
       if (!cfg.enabled || !cfg.guilds.includes(message.guild.id)) return;
