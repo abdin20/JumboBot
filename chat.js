@@ -59,6 +59,8 @@ function clean(text) {
     .replace(/<think>[\s\S]*?<\/think>/gi, "")
     .replace(/^\s*(kev)?jumbo\s*:\s*/i, "")
     .replace(/@(everyone|here)/gi, "$1")
+    .replace(/[\u{1F480}\u{2620}]\uFE0F?/gu, "") // never post skull emojis
+    .replace(/[ \t]{2,}/g, " ")
     .replace(/^["']|["']$/g, "")
     .trim()
     .slice(0, 3800);
@@ -105,6 +107,7 @@ function lineFor(msg, botId) {
   });
   if (msg.attachments?.size) text += " [image/file]";
   if (!text && msg.embeds?.length) text = "[embed: " + (msg.embeds[0].title || msg.embeds[0].description || "").slice(0, 80) + "]";
+  if (msg.author.id === botId) text = text.replace(/[\u{1F480}\u{2620}]\uFE0F?/gu, ""); // don't let him copy his old skulls
   const name = msg.author.id === botId ? "Jumbo" : msg.author.username;
   return `${name}: ${text.replace(/\s+/g, " ").slice(0, 400)}`;
 }
