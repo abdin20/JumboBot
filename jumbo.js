@@ -200,6 +200,8 @@ client.once("clientReady", async () => {
 });
 
 
+require("./chat.js")(client);
+
 client.on('messageCreate', async (message) => {
   // Handle DMs
   if (!message.guild && message.content) {
