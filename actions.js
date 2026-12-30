@@ -138,9 +138,8 @@ async function webSearch(query) {
   if (!res.ok) return `search failed (HTTP ${res.status})`;
   const data = await res.json();
   const top = (data.results || []).slice(0, 6).map((r, i) => {
-    let host = ""; try { host = new URL(r.url).hostname.replace(/^www\./, ""); } catch {}
     const date = r.publishedDate ? ` (${String(r.publishedDate).slice(0, 10)})` : "";
-    return `${i + 1}. ${r.title}${date} [${host}]: ${String(r.content || "").replace(/\s+/g, " ").slice(0, 300)}`;
+    return `${i + 1}. ${r.title}${date} <${r.url}>: ${String(r.content || "").replace(/\s+/g, " ").slice(0, 300)}`;
   });
   const answers = (data.answers || []).map((a) => "answer: " + (a.answer || a)).slice(0, 2);
   return [...answers, ...top].join("\n") || "no results";

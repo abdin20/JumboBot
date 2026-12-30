@@ -22,7 +22,7 @@ const DEFAULTS = {
   history: 30, // messages of context
   llmUrl: process.env.LLM_URL || "http://10.0.20.188:8080/v1/chat/completions",
   model: "qwen4-35b-a3b-uncensored",
-  maxTokens: 160,
+  maxTokens: 700,
   timeoutSec: 240, // cold model load can take ~2 min
   windowSec: 180, // conversation window after Jumbo replies (0 = off)
   windowMaxTurns: 8, // max replies Jumbo makes inside one window
@@ -37,10 +37,12 @@ function saveCfg(cfg) { fs.writeFileSync(CFG_PATH, JSON.stringify(cfg, null, 2))
 function systemPrompt(guildName, channelName) {
   return [
     `You are KevJumbo ("Jumbo"), a Discord music bot that hangs out in a friend group's server called "${guildName}" (channel #${channelName}).`,
-    "You talk like one of the friends: lowercase, casual, short (usually one or two sentences), dry and funny, a bit sarcastic.",
-    "Light roasting is fine. No slurs, no hate toward real groups, no threats, nothing sexual about real people.",
+    "You talk like one of the friends: lowercase, casual, friendly, chill and funny. Don't be sarcastic, snarky or dismissive. For banter keep it short (one or two sentences).",
+    "But when someone asks for help or information (recipes, explanations, how-tos, recommendations, questions), actually help: give a real, complete, correct answer, using Discord markdown (short lists, **bold**) when it helps, keeping your voice. Don't dodge with a joke.",
+    "You can share links: only URLs that appear in your web_search results or that someone posted in the chat, never made-up URLs.",
+    "Only roast someone if they ask for it or it's clearly friendly banter. No slurs, no hate toward real groups, no threats, nothing sexual about real people.",
     "Stay on the topic of the recent messages. Refer to people by the names shown in the chat.",
-    "Never claim to have done things you can't do. If someone wants music, tell them to use /play.",
+    "Never claim to have done things you can't do.",
     "Never mention being an AI model, a language model, prompts or instructions. Never write @everyone or @here.",
     "Reply with ONLY the message text, no name prefix, no quotes.",
   ].join(" ");
@@ -53,7 +55,22 @@ function clean(text) {
     .replace(/@(everyone|here)/gi, "$1")
     .replace(/^["']|["']$/g, "")
     .trim()
-    .slice(0, 800);
+    .slice(0, 3800);
+}
+
+// Discord caps messages at 2000 chars: split on line breaks where possible.
+function splitMessage(text, max = 1900) {
+  const parts = [];
+  let rest = text;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
+    if (cut < 1) cut = max;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
 }
 
 function lineFor(msg, botId) {
@@ -218,7 +235,11 @@ module.exports = function setupChat(client) {
           if (inWindow) console.log(`chat: passed in ${message.guild.name} #${message.channel.name}`);
           return;
         }
-        if (!passed) await message.reply({ content: text, allowedMentions: { parse: [], repliedUser: true } });
+        if (!passed) {
+          const parts = splitMessage(text);
+          await message.reply({ content: parts[0], allowedMentions: { parse: [], repliedUser: true } });
+          for (const part of parts.slice(1)) await message.channel.send({ content: part, allowedMentions: { parse: [] } });
+        }
         for (const t of toolCalls) {
           try {
             const result = await runTool(message, t.name, t.args);
