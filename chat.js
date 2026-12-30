@@ -129,7 +129,7 @@ async function callLLM(cfg, messages) {
   return clean((await callLLMRaw(cfg, messages)).content);
 }
 
-const ACTION_RULE = () => "You can also DO things with your tools: play/queue music, skip, stop, loop, show or edit the queue, play people's all-time most requested songs (play_greatest_hits), speak in voice chat, make polls and set reminders. " +
+const ACTION_RULE = () => "You can also DO things with your tools: play/queue music, skip, stop, loop, show or edit the queue, play people's all-time most requested songs (play_greatest_hits) or songs nobody here has played before (play_new_songs: use this for new, never heard, something different), speak in voice chat, make polls and set reminders. " +
   "Use a tool ONLY when the person clearly asks for that action. Music and voice actions happen in the requester's voice channel. " +
   "Use web_search whenever a question involves real-world things you might not know well or that may have changed: sports, scores, rosters, stats, news, current events, anime, shows, movies, games, music, artists, celebrities, products, prices, places, recommendations or trivia. Search before answering and base the answer on the results (you can search twice). Never web_search the people in this chat or anyone @mentioned: they're members of this server, not public figures, so use what the chat shows about them (or ask). If the results don't say, be honest instead of making things up. " +
   "You may add a short line of text with the action. Today is " + new Date().toLocaleDateString("en-CA", { timeZone: "America/Toronto" }) + " (Toronto time).";

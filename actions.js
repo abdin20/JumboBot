@@ -19,8 +19,10 @@ const TOOLS = [
     { query: { type: "string" } }, ["query"]),
   fn("play_song", "Play a song (search text or link) in the requester's voice channel. Set up_next to put it next in the queue instead of at the end.",
     { query: { type: "string" }, up_next: { type: "boolean" } }, ["query"]),
-  fn("play_greatest_hits", "Queue all-time most requested songs from Jumbo's history. who = 'me' (the requester), 'server' (everyone), 'gachi' (♂ right version tracks), or a username.",
+  fn("play_greatest_hits", "ONLY for favourites/most played/top songs: queue the all-time MOST requested songs from Jumbo's history. who = 'me' (the requester), 'server' (everyone), 'gachi' (♂ right version tracks), or a username.",
     { who: { type: "string" }, count: { type: "integer", description: "1-5, default 1" } }, ["who"]),
+  fn("play_new_songs", "Queue songs nobody here has requested before (something new, never heard, discover, random, deep cuts). style = what to look for, e.g. 'gachi right version remix', 'drake deep cuts', '80s synthwave'.",
+    { style: { type: "string" }, count: { type: "integer", description: "1-5, default 3" } }, ["style"]),
   fn("skip_song", "Skip the current song.", {}),
   fn("stop_music", "Stop playback and clear the queue.", {}),
   fn("toggle_loop", "Turn looping of the current song on/off.", {}),
@@ -145,6 +147,28 @@ async function webSearch(query) {
   return [...answers, ...top].join("\n") || "no results";
 }
 
+// YouTube search via the bundled yt-dlp (flat list: ids + titles only, no downloads).
+const { execFile } = require("child_process");
+const YTDLP = path.join(__dirname, "node_modules/youtube-dl-exec/bin/yt-dlp");
+function ytSearch(query, n = 25) {
+  return new Promise((resolve) => {
+    execFile(YTDLP, [`ytsearch${n}:${query}`, "--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(title)s\t%(duration)s"],
+      { timeout: 45000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+        resolve(String(stdout || "").split("\n").map((l) => l.split("\t")).filter((p) => p[0] && p[0].length === 11)
+          .map(([id, title, dur]) => ({ id, title, secs: parseFloat(dur) || 0 })));
+      });
+  });
+}
+
+async function newSongs(style, count) {
+  const heard = new Set(loadHistory().map((r) => vid(r.url)));
+  const found = await ytSearch(style, 30);
+  // skip anything already requested here, very long videos (mixes/compilations) and shorts
+  const fresh = found.filter((v) => !heard.has(v.id) && (!v.secs || (v.secs > 60 && v.secs < 600)));
+  for (let i = fresh.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [fresh[i], fresh[j]] = [fresh[j], fresh[i]]; }
+  return fresh.slice(0, count);
+}
+
 // ---- dispatcher ----
 async function runTool(message, name, args) {
   const a = args || {};
@@ -162,6 +186,14 @@ async function runTool(message, name, args) {
       if (!message.member?.voice?.channelId) { await message.reply({ content: "get in a voice channel first", allowedMentions: { parse: [], repliedUser: false } }); return "requester not in voice"; }
       for (const s of songs) await runCommand(message, "play", { search: s.url });
       return "queued: " + songs.map((s) => `${s.title} (${s.n} requests)`).join("; ");
+    }
+    case "play_new_songs": {
+      const count = Math.max(1, Math.min(5, parseInt(a.count) || 3));
+      if (!message.member?.voice?.channelId) { await message.reply({ content: "get in a voice channel first", allowedMentions: { parse: [], repliedUser: false } }); return "requester not in voice"; }
+      const songs = await newSongs(String(a.style || "music").slice(0, 120), count);
+      if (!songs.length) return `couldn't find anything new for "${a.style}"`;
+      for (const s of songs) await runCommand(message, "play", { search: `https://www.youtube.com/watch?v=${s.id}` });
+      return "queued new: " + songs.map((s) => s.title).join("; ");
     }
     case "skip_song": await runCommand(message, "skip", {}); return "skipped";
     case "stop_music": await runCommand(message, "stop", {}); return "stopped";
@@ -184,4 +216,4 @@ async function runTool(message, name, args) {
   }
 }
 
-module.exports = { TOOLS, INFO_TOOLS, runTool, topSongs, webSearch };
+module.exports = { TOOLS, INFO_TOOLS, runTool, topSongs, webSearch, newSongs };
