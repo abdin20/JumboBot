@@ -8,7 +8,7 @@
 // to stay quiet when the message isn't meant for Jumbo.
 const fs = require("fs");
 const path = require("path");
-const { TOOLS, runTool } = require("./actions.js");
+const { TOOLS, INFO_TOOLS, runTool } = require("./actions.js");
 let isBanned = () => false;
 try { ({ isBanned } = require("./bans.js")); } catch {}
 
@@ -90,6 +90,7 @@ async function callLLM(cfg, messages) {
 
 const ACTION_RULE = () => "You can also DO things with your tools: play/queue music, skip, stop, loop, show or edit the queue, play people's all-time most requested songs (play_greatest_hits), speak in voice chat, make polls and set reminders. " +
   "Use a tool ONLY when the person clearly asks for that action. Music and voice actions happen in the requester's voice channel. " +
+  "For anything factual you're not sure about (sports, scores, rosters, stats, news, current events), call web_search first and only state facts found in the results; if the results don't say, joke instead of making things up. " +
   "You may add a short line of text with the action. Today is " + new Date().toLocaleDateString("en-CA", { timeZone: "America/Toronto" }) + " (Toronto time).";
 
 const PASS_RULE = "You are already in a conversation in this channel. If the last message is NOT directed at Jumbo and doesn't invite Jumbo to answer (e.g. people talking to each other), reply with exactly PASS and nothing else.";
@@ -100,15 +101,33 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
   const history = [...fetched.values()].reverse().concat([message]);
   const transcript = history.map((m) => lineFor(m, client.user.id)).join("\n");
   const sys = systemPrompt(message.guild.name, message.channel.name) + (withTools ? " " + ACTION_RULE() : "") + (allowPass ? " " + PASS_RULE : "");
-  const msg = await callLLMRaw(cfg, [
+  const convo = [
     { role: "system", content: sys },
     { role: "user", content: `Recent chat (oldest first):\n${transcript}\n\nWrite Jumbo's reply to ${message.author.username}'s last message.` },
-  ], withTools ? TOOLS : null);
-  const toolCalls = (msg.tool_calls || []).slice(0, 3).map((t) => {
+  ];
+  const parse = (t) => {
     let args = {};
     try { args = typeof t.function?.arguments === "string" ? JSON.parse(t.function.arguments || "{}") : (t.function?.arguments || {}); } catch {}
-    return { name: t.function?.name, args };
-  }).filter((t) => t.name);
+    return { id: t.id, name: t.function?.name, args };
+  };
+  let msg = await callLLMRaw(cfg, convo, withTools ? TOOLS : null);
+  // Info tools (web_search): run them and feed results back, up to 2 rounds.
+  for (let round = 0; withTools && round < 2; round++) {
+    const calls = (msg.tool_calls || []).map(parse).filter((t) => t.name);
+    const info = calls.filter((t) => INFO_TOOLS.has(t.name)).slice(0, 2);
+    if (!info.length) break;
+    convo.push({ role: "assistant", content: msg.content || "", tool_calls: msg.tool_calls });
+    for (const t of calls) {
+      let result = "skipped";
+      if (INFO_TOOLS.has(t.name)) {
+        try { result = await runTool(message, t.name, t.args); } catch (e) { result = "error: " + e.message; }
+        console.log(`chat info: ${t.name} ${JSON.stringify(t.args).slice(0, 120)}`);
+      }
+      convo.push({ role: "tool", tool_call_id: t.id, content: String(result).slice(0, 3000) });
+    }
+    msg = await callLLMRaw(cfg, convo, TOOLS);
+  }
+  const toolCalls = (msg.tool_calls || []).map(parse).filter((t) => t.name && !INFO_TOOLS.has(t.name)).slice(0, 3);
   return { text: clean(msg.content), toolCalls };
 }
 

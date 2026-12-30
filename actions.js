@@ -10,7 +10,13 @@ const GACHI = /♂|gachi|right\s*♂?\s*version|right ver\b/i;
 // Discord renames: old embed name -> current username
 const ALIASES = { "el retard": "dont_be_a_hero_", Zoon: "notzoon", jet: "jet7329" };
 
+const SEARX_URL = process.env.SEARX_URL || "http://10.0.20.122:8081/search";
+// Tools whose result is fed back to the model (instead of being an action in Discord).
+const INFO_TOOLS = new Set(["web_search"]);
+
 const TOOLS = [
+  fn("web_search", "Search the web (news, sports scores, rosters, stats, current events, anything you are not sure about). Returns result snippets.",
+    { query: { type: "string" } }, ["query"]),
   fn("play_song", "Play a song (search text or link) in the requester's voice channel. Set up_next to put it next in the queue instead of at the end.",
     { query: { type: "string" }, up_next: { type: "boolean" } }, ["query"]),
   fn("play_greatest_hits", "Queue all-time most requested songs from Jumbo's history. who = 'me' (the requester), 'server' (everyone), 'gachi' (♂ right version tracks), or a username.",
@@ -126,10 +132,26 @@ function topSongs(who, requester, count) {
   return [...counts.values()].sort((a, b) => b.n - a.n).slice(0, count);
 }
 
+async function webSearch(query) {
+  const url = `${SEARX_URL}?q=${encodeURIComponent(String(query).slice(0, 200))}&format=json`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!res.ok) return `search failed (HTTP ${res.status})`;
+  const data = await res.json();
+  const top = (data.results || []).slice(0, 6).map((r, i) => {
+    let host = ""; try { host = new URL(r.url).hostname.replace(/^www\./, ""); } catch {}
+    const date = r.publishedDate ? ` (${String(r.publishedDate).slice(0, 10)})` : "";
+    return `${i + 1}. ${r.title}${date} [${host}]: ${String(r.content || "").replace(/\s+/g, " ").slice(0, 300)}`;
+  });
+  const answers = (data.answers || []).map((a) => "answer: " + (a.answer || a)).slice(0, 2);
+  return [...answers, ...top].join("\n") || "no results";
+}
+
 // ---- dispatcher ----
 async function runTool(message, name, args) {
   const a = args || {};
   switch (name) {
+    case "web_search":
+      return webSearch(a.query || "");
     case "play_song":
       if (!a.query) return "no song given";
       await runCommand(message, a.up_next ? "next" : "play", { search: String(a.query).slice(0, 200) });
@@ -163,4 +185,4 @@ async function runTool(message, name, args) {
   }
 }
 
-module.exports = { TOOLS, runTool, topSongs };
+module.exports = { TOOLS, INFO_TOOLS, runTool, topSongs, webSearch };
