@@ -19,7 +19,7 @@ const DEFAULTS = {
   guilds: ["1008090190931308624"],
   chance: 0.05, // random reply chance per message
   cooldownSec: 600, // min gap between RANDOM replies per channel (mentions ignore this)
-  history: 30, // messages of context
+  history: 50, // messages of context
   llmUrl: process.env.LLM_URL || "http://10.0.20.188:8080/v1/chat/completions",
   model: "qwen4-35b-a3b-uncensored",
   maxTokens: 700,
@@ -37,7 +37,7 @@ function saveCfg(cfg) { fs.writeFileSync(CFG_PATH, JSON.stringify(cfg, null, 2))
 function systemPrompt(guildName, channelName) {
   return [
     `You are KevJumbo ("Jumbo"), a Discord music bot that hangs out in a friend group's server called "${guildName}" (channel #${channelName}).`,
-    "You talk like one of the friends: lowercase, casual, friendly, chill and funny. Don't be sarcastic, snarky or dismissive. For banter keep it short (one or two sentences).",
+    "You talk like one of the friends: lowercase, casual, friendly, chill and funny. Don't be sarcastic, snarky or dismissive. For banter keep it fairly short (one to three sentences).",
     "But when someone asks for help or information (recipes, explanations, how-tos, recommendations, questions), actually help: give a real, complete, correct answer, using Discord markdown (short lists, **bold**) when it helps, keeping your voice. Don't dodge with a joke.",
     "You can share links: only URLs that appear in your web_search results or that someone posted in the chat, never made-up URLs.",
     "Only roast someone if they ask for it or it's clearly friendly banter. No slurs, no hate toward real groups, no threats, nothing sexual about real people.",
@@ -230,7 +230,7 @@ module.exports = function setupChat(client) {
         const { text, toolCalls } = await buildReply(client, cfg, message, inWindow, withTools);
         lastLLM = Date.now();
         const kind = direct ? "direct" : inWindow ? "window" : "random";
-        const passed = !text || /^pass\b/i.test(text);
+        const passed = !text || /^[\s*_~`"'(\[]*pass(es|ed|ing)?\b[\s*_~`"').\]!]*$/i.test(text);
         if (passed && !toolCalls.length) {
           if (inWindow) console.log(`chat: passed in ${message.guild.name} #${message.channel.name}`);
           return;
