@@ -2,12 +2,15 @@
 // Replies every time it is @mentioned, replied to, or named ("jumbo"/"kevjumbo" in the text); otherwise replies at random
 // (chance per message, with a per-channel cooldown). Settings live in chat-config.json.
 // Owner-only text commands (any server): "jumbo chat on|off", "jumbo chance <percent>",
-// "jumbo cooldown <minutes>", "jumbo window <minutes>|off", "jumbo server add|remove <guildId>", "jumbo status".
+// "jumbo cooldown <minutes>", "jumbo window <minutes>|off", "jumbo actions on|off", "jumbo server add|remove <guildId>", "jumbo status".
 // Conversation window: after Jumbo replies, the next messages in that channel (for windowSec,
 // reset by each message from a participant) are offered to the model, which may answer PASS
 // to stay quiet when the message isn't meant for Jumbo.
 const fs = require("fs");
 const path = require("path");
+const { TOOLS, runTool } = require("./actions.js");
+let isBanned = () => false;
+try { ({ isBanned } = require("./bans.js")); } catch {}
 
 const CFG_PATH = path.join(__dirname, "chat-config.json");
 const DEFAULTS = {
@@ -65,31 +68,48 @@ function lineFor(msg, botId) {
   return `${name}: ${text.replace(/\s+/g, " ").slice(0, 400)}`;
 }
 
-async function callLLM(cfg, messages) {
+async function callLLMRaw(cfg, messages, tools = null) {
+  const body = {
+    model: cfg.model, max_tokens: cfg.maxTokens, temperature: 0.9,
+    chat_template_kwargs: { enable_thinking: false }, messages,
+  };
+  if (tools) body.tools = tools;
   const res = await fetch(cfg.llmUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: cfg.model, max_tokens: cfg.maxTokens, temperature: 0.9,
-      chat_template_kwargs: { enable_thinking: false }, messages,
-    }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(cfg.timeoutSec * 1000),
   });
   if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
   const data = await res.json();
-  return clean(data.choices?.[0]?.message?.content);
+  return data.choices?.[0]?.message || {};
 }
+async function callLLM(cfg, messages) {
+  return clean((await callLLMRaw(cfg, messages)).content);
+}
+
+const ACTION_RULE = () => "You can also DO things with your tools: play/queue music, skip, stop, loop, show or edit the queue, play people's all-time most requested songs (play_greatest_hits), speak in voice chat, make polls and set reminders. " +
+  "Use a tool ONLY when the person clearly asks for that action. Music and voice actions happen in the requester's voice channel. " +
+  "You may add a short line of text with the action. Today is " + new Date().toLocaleDateString("en-CA", { timeZone: "America/Toronto" }) + " (Toronto time).";
 
 const PASS_RULE = "You are already in a conversation in this channel. If the last message is NOT directed at Jumbo and doesn't invite Jumbo to answer (e.g. people talking to each other), reply with exactly PASS and nothing else.";
 
-async function buildReply(client, cfg, message, allowPass = false) {
+// Returns { text, toolCalls }. Tools are only offered when someone is talking to Jumbo.
+async function buildReply(client, cfg, message, allowPass = false, withTools = false) {
   const fetched = await message.channel.messages.fetch({ limit: cfg.history, before: message.id });
   const history = [...fetched.values()].reverse().concat([message]);
   const transcript = history.map((m) => lineFor(m, client.user.id)).join("\n");
-  return callLLM(cfg, [
-    { role: "system", content: systemPrompt(message.guild.name, message.channel.name) + (allowPass ? " " + PASS_RULE : "") },
+  const sys = systemPrompt(message.guild.name, message.channel.name) + (withTools ? " " + ACTION_RULE() : "") + (allowPass ? " " + PASS_RULE : "");
+  const msg = await callLLMRaw(cfg, [
+    { role: "system", content: sys },
     { role: "user", content: `Recent chat (oldest first):\n${transcript}\n\nWrite Jumbo's reply to ${message.author.username}'s last message.` },
-  ]);
+  ], withTools ? TOOLS : null);
+  const toolCalls = (msg.tool_calls || []).slice(0, 3).map((t) => {
+    let args = {};
+    try { args = typeof t.function?.arguments === "string" ? JSON.parse(t.function.arguments || "{}") : (t.function?.arguments || {}); } catch {}
+    return { name: t.function?.name, args };
+  }).filter((t) => t.name);
+  return { text: clean(msg.content), toolCalls };
 }
 
 async function handleOwnerCommand(message, cfg) {
@@ -98,6 +118,7 @@ async function handleOwnerCommand(message, cfg) {
   if (c === "chat" && /^(on|off)$/i.test(arg1 || "")) cfg.enabled = arg1.toLowerCase() === "on";
   else if (c === "chance" && !isNaN(parseFloat(arg1))) cfg.chance = Math.max(0, Math.min(100, parseFloat(arg1))) / 100;
   else if (c === "cooldown" && !isNaN(parseFloat(arg1))) cfg.cooldownSec = Math.max(0, parseFloat(arg1) * 60);
+  else if (c === "actions" && /^(on|off)$/i.test(arg1 || "")) cfg.actions = arg1.toLowerCase() === "on";
   else if (c === "window" && /^off$/i.test(arg1 || "")) cfg.windowSec = 0;
   else if (c === "window" && !isNaN(parseFloat(arg1))) cfg.windowSec = Math.max(0, parseFloat(arg1) * 60);
   else if (c === "server" && /^(add|remove)$/i.test(arg1 || "") && /^\d+$/.test(arg2 || "")) {
@@ -108,7 +129,7 @@ async function handleOwnerCommand(message, cfg) {
   saveCfg(cfg);
   const names = cfg.guilds.map((id) => message.client.guilds.cache.get(id)?.name || id).join(", ");
   await message.reply({
-    content: `chat **${cfg.enabled ? "on" : "off"}** · random chance ${(cfg.chance * 100).toFixed(1)}% · cooldown ${Math.round(cfg.cooldownSec / 60)} min · convo window ${cfg.windowSec ? Math.round(cfg.windowSec / 60) + " min" : "off"} · servers: ${names}`,
+    content: `chat **${cfg.enabled ? "on" : "off"}** · random chance ${(cfg.chance * 100).toFixed(1)}% · cooldown ${Math.round(cfg.cooldownSec / 60)} min · actions ${cfg.actions === false ? "off" : "on"} · convo window ${cfg.windowSec ? Math.round(cfg.windowSec / 60) + " min" : "off"} · servers: ${names}`,
     allowedMentions: { parse: [], repliedUser: false },
   });
   return true;
@@ -130,7 +151,7 @@ module.exports = function setupChat(client) {
       if (!message.guild || message.author.bot) return;
       const cfg = loadCfg();
 
-      if (message.author.id === cfg.owner && /^jumbo\s+(chat|chance|cooldown|window|server|status)\b/i.test(message.content)) {
+      if (message.author.id === cfg.owner && /^jumbo\s+(chat|chance|cooldown|window|actions|server|status)\b/i.test(message.content)) {
         if (await handleOwnerCommand(message, cfg)) return;
       }
       if (!cfg.enabled || !cfg.guilds.includes(message.guild.id)) return;
@@ -169,15 +190,26 @@ module.exports = function setupChat(client) {
         typing = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
       }
       try {
-        const reply = await buildReply(client, cfg, message, inWindow);
+        const withTools = cfg.actions !== false && (direct || inWindow) && !isBanned(message.author.id);
+        const { text, toolCalls } = await buildReply(client, cfg, message, inWindow, withTools);
         lastLLM = Date.now();
         const kind = direct ? "direct" : inWindow ? "window" : "random";
-        if (!reply || /^pass\b/i.test(reply)) {
+        const passed = !text || /^pass\b/i.test(text);
+        if (passed && !toolCalls.length) {
           if (inWindow) console.log(`chat: passed in ${message.guild.name} #${message.channel.name}`);
           return;
         }
-        await message.reply({ content: reply, allowedMentions: { parse: [], repliedUser: true } });
-        console.log(`chat: replied in ${message.guild.name} #${message.channel.name} (${kind})`);
+        if (!passed) await message.reply({ content: text, allowedMentions: { parse: [], repliedUser: true } });
+        for (const t of toolCalls) {
+          try {
+            const result = await runTool(message, t.name, t.args);
+            console.log(`chat action: ${message.author.username} -> ${t.name} ${JSON.stringify(t.args).slice(0, 150)} => ${String(result).slice(0, 200)}`);
+          } catch (err) {
+            console.error(`chat action failed: ${t.name}:`, err.message);
+            await message.reply({ content: `tried to ${t.name.replace(/_/g, " ")} but it broke 💀`, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+          }
+        }
+        console.log(`chat: replied in ${message.guild.name} #${message.channel.name} (${kind}${toolCalls.length ? ", actions: " + toolCalls.map((t) => t.name).join(",") : ""})`);
         if (cfg.windowSec > 0) {
           const cur = convos.get(message.channel.id);
           const live = cur && Date.now() < cur.expires;
