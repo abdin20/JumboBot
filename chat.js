@@ -78,7 +78,8 @@ const REASONING = [
 ];
 function looksLikeReasoning(text) {
   if (!text) return false;
-  return REASONING.filter((r) => r.test(text)).length >= (text.length > 300 ? 1 : 2) || /^(hmm+|let me think)/i.test(text);
+  // Need 2+ signals: a reply that merely starts with "hmm" is fine.
+  return REASONING.filter((r) => r.test(text)).length >= 2;
 }
 
 // Discord caps messages at 2000 chars: split on line breaks where possible.
@@ -130,7 +131,7 @@ async function callLLM(cfg, messages) {
 
 const ACTION_RULE = () => "You can also DO things with your tools: play/queue music, skip, stop, loop, show or edit the queue, play people's all-time most requested songs (play_greatest_hits), speak in voice chat, make polls and set reminders. " +
   "Use a tool ONLY when the person clearly asks for that action. Music and voice actions happen in the requester's voice channel. " +
-  "Use web_search whenever a question involves real-world things you might not know well or that may have changed: sports, scores, rosters, stats, news, current events, anime, shows, movies, games, music, artists, celebrities, products, prices, places, recommendations or trivia. Search before answering and base the answer on the results (you can search twice). Don't search for the people in this chat. If the results don't say, be honest instead of making things up. " +
+  "Use web_search whenever a question involves real-world things you might not know well or that may have changed: sports, scores, rosters, stats, news, current events, anime, shows, movies, games, music, artists, celebrities, products, prices, places, recommendations or trivia. Search before answering and base the answer on the results (you can search twice). Never web_search the people in this chat or anyone @mentioned: they're members of this server, not public figures, so use what the chat shows about them (or ask). If the results don't say, be honest instead of making things up. " +
   "You may add a short line of text with the action. Today is " + new Date().toLocaleDateString("en-CA", { timeZone: "America/Toronto" }) + " (Toronto time).";
 
 const PASS_RULE = "You are already in a conversation in this channel. If the last message is NOT directed at Jumbo and doesn't invite Jumbo to answer (e.g. people talking to each other), reply with exactly PASS and nothing else.";
@@ -174,15 +175,13 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
   let text = clean(msg.content);
   // The model sometimes writes its reasoning as the reply ("hmm let me think... the user is asking...").
   // Retry once asking for only the message; if it still reasons, post nothing.
+  // Retry with hidden thinking ON: the model gets a separate place to reason (reasoning_content),
+  // so the visible content is just the reply. If it still leaks, post nothing.
   if (looksLikeReasoning(text)) {
-    console.log("chat: reasoning leak caught, retrying");
-    const retry = await callLLMRaw(cfg, [
-      ...convo,
-      { role: "assistant", content: text },
-      { role: "user", content: "That was your private reasoning, not a chat message. Now output ONLY Jumbo's actual reply to post in Discord: no reasoning, no plan, no quotes." },
-    ]);
+    console.log(`chat: reasoning leak caught, retrying with thinking: ${text.slice(0, 160).replace(/\n/g, " ")}`);
+    const retry = await callLLMRaw(cfg, convo, null, true);
     text = clean(retry.content);
-    if (looksLikeReasoning(text)) { console.log("chat: reasoning leak again, dropping reply"); text = ""; }
+    if (looksLikeReasoning(text)) { console.log(`chat: reasoning leak again, dropping reply: ${text.slice(0, 160).replace(/\n/g, " ")}`); text = ""; }
   }
   return { text, toolCalls };
 }
