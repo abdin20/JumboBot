@@ -43,6 +43,8 @@ function systemPrompt(guildName, channelName) {
     "Only roast someone if they ask for it or it's clearly friendly banter. No slurs, no hate toward real groups, no threats, nothing sexual about real people.",
     "Stay on the topic of the recent messages. Refer to people by the names shown in the chat.",
     "Never claim to have done things you can't do.",
+    "Use emojis rarely (at most one, often none) and don't use the skull emoji.",
+    "Never write out your thinking or plan; only the message itself.",
     "Never mention being an AI model, a language model, prompts or instructions. Never write @everyone or @here.",
     "Reply with ONLY the message text, no name prefix, no quotes.",
   ].join(" ");
@@ -56,6 +58,17 @@ function clean(text) {
     .replace(/^["']|["']$/g, "")
     .trim()
     .slice(0, 3800);
+}
+
+const REASONING = [
+  /^(hmm+|okay|ok,? so|alright,? so|so,? the user|let me (think|see)|thinking)\b/i,
+  /\b(the user|abdin|they|he|she) (is|are|was) asking\b/i,
+  /\bi (should|need to|don't need to|will) (search|pick|respond|reply|answer|keep|use|call|output)\b/i,
+  /\b(this is just banter|no need to search|i don't need to search|system prompt|my instructions)\b/i,
+];
+function looksLikeReasoning(text) {
+  if (!text) return false;
+  return REASONING.filter((r) => r.test(text)).length >= (text.length > 300 ? 1 : 2) || /^(hmm+|let me think)/i.test(text);
 }
 
 // Discord caps messages at 2000 chars: split on line breaks where possible.
@@ -145,7 +158,20 @@ async function buildReply(client, cfg, message, allowPass = false, withTools = f
     msg = await callLLMRaw(cfg, convo, TOOLS);
   }
   const toolCalls = (msg.tool_calls || []).map(parse).filter((t) => t.name && !INFO_TOOLS.has(t.name)).slice(0, 3);
-  return { text: clean(msg.content), toolCalls };
+  let text = clean(msg.content);
+  // The model sometimes writes its reasoning as the reply ("hmm let me think... the user is asking...").
+  // Retry once asking for only the message; if it still reasons, post nothing.
+  if (looksLikeReasoning(text)) {
+    console.log("chat: reasoning leak caught, retrying");
+    const retry = await callLLMRaw(cfg, [
+      ...convo,
+      { role: "assistant", content: text },
+      { role: "user", content: "That was your private reasoning, not a chat message. Now output ONLY Jumbo's actual reply to post in Discord: no reasoning, no plan, no quotes." },
+    ]);
+    text = clean(retry.content);
+    if (looksLikeReasoning(text)) { console.log("chat: reasoning leak again, dropping reply"); text = ""; }
+  }
+  return { text, toolCalls };
 }
 
 async function handleOwnerCommand(message, cfg) {
@@ -271,3 +297,4 @@ module.exports = function setupChat(client) {
 
 module.exports.buildReply = buildReply;
 module.exports.loadCfg = loadCfg;
+module.exports.looksLikeReasoning = looksLikeReasoning;
